@@ -168,7 +168,7 @@ static LONG RFReAllocateReaderSpace(void)
 	/* Allocate each new reader structure */
 	for (int i = pcsclite_max_reader_context; i < new_size; i++)
 	{
-		sReadersContexts[i] = malloc(sizeof(READER_CONTEXT));
+		sReadersContexts[i] = calloc(1, sizeof(READER_CONTEXT));
 		sReadersContexts[i]->vHandle = NULL;
 		atomic_init(&sReadersContexts[i]->hLockId, 0);
 		atomic_init(&sReadersContexts[i]->contexts, 0);
