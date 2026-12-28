@@ -58,7 +58,21 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "winscard_svc.h"
 #include "simclist.h"
 
-static list_t ClientsWaitingForEvent;	/**< list of client file descriptors */
+/* The client reads the size and array after registering. Its socket has
+ * no framing to distinguish an asynchronous event from those replies.
+ * Keep the first wakeup until the snapshot is completely sent. */
+struct event_waiter {
+	int32_t fd; /* first member for list_comparator_int32_t */
+	enum { SNAPSHOT, WAITING, NOTIFIED, CANCELLED } state;
+};
+
+static size_t waiter_size(const void *unused)
+{
+	(void)unused;
+	return sizeof(struct event_waiter);
+}
+
+static list_t ClientsWaitingForEvent;
 pthread_mutex_t ClientsWaitingForEvent_lock;	/**< lock for the above list */
 
 static void * EHStatusHandlerThread(READER_CONTEXT *);
@@ -72,8 +86,9 @@ LONG EHRegisterClientForEvent(int32_t filedes)
 
 	if (list_locate(&ClientsWaitingForEvent, &filedes) < 0)
 	{
-	    lrv = list_append(&ClientsWaitingForEvent, &filedes);
-	    if (lrv < 0)
+		struct event_waiter waiter = { filedes, SNAPSHOT };
+		lrv = list_append(&ClientsWaitingForEvent, &waiter);
+		if (lrv < 0)
 			rv = SCARD_E_NO_MEMORY;
 	}
 	else
@@ -108,47 +123,76 @@ LONG EHTryToUnregisterClientForEvent(int32_t filedes)
 	return rv;
 } /* EHTryToUnregisterClientForEvent */
 
-/**
- * Unregister a client and log an error if the client is not found
- */
-LONG EHUnregisterClientForEvent(int32_t filedes)
+/* Called with ClientsWaitingForEvent_lock held. A wait is one-shot. */
+static LONG signal_waiter(int index, LONG result)
 {
-	LONG rv = EHTryToUnregisterClientForEvent(filedes);
+	struct event_waiter *waiter = list_get_at(&ClientsWaitingForEvent, index);
+	int32_t fd = waiter->fd;
 
-	if (rv != SCARD_S_SUCCESS)
-		Log2(PCSC_LOG_ERROR, "Can't remove client: %d", filedes);
+	(void)list_delete_at(&ClientsWaitingForEvent, index);
+	return MSGSignalClient(fd, result);
+}
 
-	return rv;
-} /* EHUnregisterClientForEvent */
-
-/**
- * Sends an asynchronous event to any waiting client
- */
-void EHSignalEventToClients(void)
+LONG EHReaderStatesSent(int32_t filedes)
 {
-	int32_t filedes;
+	LONG rv = SCARD_S_SUCCESS;
+	int index;
 
 	(void)pthread_mutex_lock(&ClientsWaitingForEvent_lock);
-
-	(void)list_iterator_start(&ClientsWaitingForEvent);
-	while (list_iterator_hasnext(&ClientsWaitingForEvent))
+	index = list_locate(&ClientsWaitingForEvent, &filedes);
+	if (index >= 0)
 	{
-        filedes = *(int32_t *)list_iterator_next(&ClientsWaitingForEvent);
-		MSGSignalClient(filedes, SCARD_S_SUCCESS);
+		struct event_waiter *waiter = list_get_at(&ClientsWaitingForEvent, index);
+		if (waiter->state == NOTIFIED || waiter->state == CANCELLED)
+			rv = signal_waiter(index, waiter->state == CANCELLED ?
+				SCARD_E_CANCELLED : SCARD_S_SUCCESS);
+		else
+			waiter->state = WAITING;
 	}
-	(void)list_iterator_stop(&ClientsWaitingForEvent);
-
-	(void)list_clear(&ClientsWaitingForEvent);
-
 	(void)pthread_mutex_unlock(&ClientsWaitingForEvent_lock);
-} /* EHSignalEventToClients */
+	return rv;
+}
+
+LONG EHCancelClientForEvent(int32_t filedes)
+{
+	LONG rv = SCARD_S_SUCCESS;
+	int index;
+
+	(void)pthread_mutex_lock(&ClientsWaitingForEvent_lock);
+	index = list_locate(&ClientsWaitingForEvent, &filedes);
+	if (index >= 0)
+	{
+		struct event_waiter *waiter = list_get_at(&ClientsWaitingForEvent, index);
+		if (waiter->state == SNAPSHOT)
+			waiter->state = CANCELLED;
+		else if (waiter->state == WAITING)
+			rv = signal_waiter(index, SCARD_E_CANCELLED);
+	}
+	(void)pthread_mutex_unlock(&ClientsWaitingForEvent_lock);
+	return rv;
+}
+
+void EHSignalEventToClients(void)
+{
+	(void)pthread_mutex_lock(&ClientsWaitingForEvent_lock);
+	/* Walk backwards since signaling removes the entry. */
+	for (int i = list_size(&ClientsWaitingForEvent); i > 0; i--)
+	{
+		struct event_waiter *waiter = list_get_at(&ClientsWaitingForEvent, i - 1);
+		if (waiter->state == SNAPSHOT)
+			waiter->state = NOTIFIED;
+		else if (waiter->state == WAITING)
+			(void)signal_waiter(i - 1, SCARD_S_SUCCESS);
+	}
+	(void)pthread_mutex_unlock(&ClientsWaitingForEvent_lock);
+}
 
 LONG EHInitializeEventStructures(void)
 {
 	(void)list_init(&ClientsWaitingForEvent);
 
 	/* request to store copies, and provide the metric function */
-    (void)list_attributes_copy(&ClientsWaitingForEvent, list_meter_int32_t, 1);
+    (void)list_attributes_copy(&ClientsWaitingForEvent, waiter_size, 1);
 
 	/* setting the comparator, so the list can sort, find the min, max etc */
     (void)list_attributes_comparator(&ClientsWaitingForEvent, list_comparator_int32_t);

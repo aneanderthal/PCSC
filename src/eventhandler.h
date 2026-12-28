@@ -47,7 +47,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 	LONG EHTryToUnregisterClientForEvent(int32_t filedes);
 	LONG EHRegisterClientForEvent(int32_t filedes);
-	LONG EHUnregisterClientForEvent(int32_t filedes);
+	LONG EHReaderStatesSent(int32_t filedes);
+	LONG EHCancelClientForEvent(int32_t filedes);
 	void EHSignalEventToClients(void);
 	LONG EHInitializeEventStructures(void);
 	LONG EHDeinitializeEventStructures(void);

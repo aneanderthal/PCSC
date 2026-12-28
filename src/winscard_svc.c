@@ -360,6 +360,8 @@ static void * ContextThread(LPVOID newContext)
 	SCONTEXT * threadContext = (SCONTEXT *) newContext;
 	int32_t filedes = threadContext->dwClientID;
 	bool old_reader_state_api = false;
+	bool snapshot_pending = false;
+	int32_t reader_count = 0;
 
 	if (IsClientAuthorized(filedes, "access_pcsc", NULL) == 0)
 	{
@@ -383,7 +385,6 @@ static void * ContextThread(LPVOID newContext)
 		{
 			/* Clean up the dead client */
 			Log2(PCSC_LOG_DEBUG, "Client die: %d", filedes);
-			EHTryToUnregisterClientForEvent(filedes);
 			goto exit;
 		}
 
@@ -449,7 +450,7 @@ static void * ContextThread(LPVOID newContext)
 				RFWaitForReaderInit();
 #endif
 
-				MSGSendReaderStates(filedes, true);
+				ret = MSGSendReaderStates(filedes, true, PCSCLITE_MAX_READERS_CONTEXTS);
 			}
 			break;
 
@@ -462,10 +463,16 @@ static void * ContextThread(LPVOID newContext)
 				RFWaitForReaderInit();
 #endif
 
-				/* add the client fd to the list and dump the readers state */
-				EHRegisterClientForEvent(filedes);
+				if (EHRegisterClientForEvent(filedes) != SCARD_S_SUCCESS)
+					goto exit;
+				snapshot_pending = true;
 				if (old_reader_state_api)
-					MSGSendReaderStates(filedes, true);
+				{
+					ret = MSGSendReaderStates(filedes, true, PCSCLITE_MAX_READERS_CONTEXTS);
+					if (ret == SCARD_S_SUCCESS)
+						ret = EHReaderStatesSent(filedes);
+					snapshot_pending = false;
+				}
 			}
 			break;
 
@@ -479,7 +486,9 @@ static void * ContextThread(LPVOID newContext)
 				LONG rv;
 
 				/* remove the client fd from the list */
-				rv = EHUnregisterClientForEvent(filedes);
+				/* A notification can already have consumed this wait. */
+				rv = EHTryToUnregisterClientForEvent(filedes);
+				snapshot_pending = false;
 
 				/* send the response only if the client was still in the
 				 * list */
@@ -508,9 +517,12 @@ static void * ContextThread(LPVOID newContext)
 			case CMD_GET_READERS_STATE_SIZE:
 			{
 				/* nothing to read */
-				int32_t array_size = pcsclite_max_reader_context;
-
-				ret = MessageSend(&array_size, sizeof(array_size), filedes);
+				/* Remember the advertised size even if hotplug grows the
+				 * table before the array request arrives. */
+				pthread_mutex_lock(&sReadersContextsMutex);
+				reader_count = pcsclite_max_reader_context;
+				pthread_mutex_unlock(&sReadersContextsMutex);
+				ret = MessageSend(&reader_count, sizeof(reader_count), filedes);
 			}
 			break;
 
@@ -523,7 +535,10 @@ static void * ContextThread(LPVOID newContext)
 				RFWaitForReaderInit();
 #endif
 
-				MSGSendReaderStates(filedes, false);
+				ret = MSGSendReaderStates(filedes, false, reader_count);
+				if (snapshot_pending && ret == SCARD_S_SUCCESS)
+					ret = EHReaderStatesSent(filedes);
+				snapshot_pending = false;
 			}
 			break;
 
@@ -699,19 +714,7 @@ static void * ContextThread(LPVOID newContext)
 				caStr.rv = SCARD_E_INVALID_HANDLE;
 
 				if (found)
-				{
-					LONG rv;
-
-					/* the client should not receive the event
-					 * notification now the waiting has been cancelled */
-					rv = EHUnregisterClientForEvent(fd);
-
-					/* signal the client only if it was still waiting */
-					if (SCARD_S_SUCCESS == rv)
-						caStr.rv = MSGSignalClient(fd, SCARD_E_CANCELLED);
-					else
-						caStr.rv = SCARD_S_SUCCESS;
-				}
+					caStr.rv = EHCancelClientForEvent(fd);
 
 				WRITE_BODY(caStr);
 			}
@@ -904,6 +907,7 @@ buffer_overflow:
 wrong_length:
 	Log2(PCSC_LOG_DEBUG, "Wrong length: %d", filedes);
 exit:
+	EHTryToUnregisterClientForEvent(filedes);
 	(void)close(filedes);
 	MSGCleanupClient(threadContext);
 	(void)pthread_exit((LPVOID) NULL);
@@ -926,7 +930,7 @@ LONG MSGSignalClient(uint32_t filedes, LONG rv)
 	return ret;
 } /* MSGSignalClient */
 
-LONG MSGSendReaderStates(uint32_t filedes, bool old_api)
+LONG MSGSendReaderStates(uint32_t filedes, bool old_api, int count)
 {
 	uint32_t ret = SCARD_S_SUCCESS;
 
@@ -934,21 +938,20 @@ LONG MSGSendReaderStates(uint32_t filedes, bool old_api)
 
 	pthread_mutex_lock(&sReadersContextsMutex);
 	int length = pcsclite_max_reader_context;
-	if (old_api)
-	{
-		if (length > PCSCLITE_MAX_READERS_CONTEXTS)
-			length = PCSCLITE_MAX_READERS_CONTEXTS;
-	}
+	if (count > 0 && count < length)
+		length = count;
 
 	/* dump the readers state */
 	for (int i=0; i<length; i++)
 	{
 		ret = MessageSend(&sReadersContexts[i]->readerState,
 			sizeof(READER_STATE), filedes);
+		if (ret != SCARD_S_SUCCESS)
+			break;
 	}
 	pthread_mutex_unlock(&sReadersContextsMutex);
 
-	if (old_api)
+	if (old_api && ret == SCARD_S_SUCCESS)
 	{
 		/* complete the list */
 		if (length < PCSCLITE_MAX_READERS_CONTEXTS)
